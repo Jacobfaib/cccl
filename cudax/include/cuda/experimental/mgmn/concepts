@@ -25,6 +25,7 @@
 // IWYU pragma: begin_exports
 #include <cuda/experimental/mgmn/__concepts/common.h>
 #include <cuda/experimental/mgmn/__concepts/communicator.h>
+#include <cuda/experimental/mgmn/__concepts/device_communicator.h>
 #include <cuda/experimental/mgmn/__concepts/has_all_gather.h>
 #include <cuda/experimental/mgmn/__concepts/has_all_gather_v.h>
 #include <cuda/experimental/mgmn/__concepts/has_all_reduce.h>
