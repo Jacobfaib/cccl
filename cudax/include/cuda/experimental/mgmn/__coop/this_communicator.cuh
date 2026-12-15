@@ -27,105 +27,32 @@
 #include <cuda/__fwd/hierarchy.h>
 #include <cuda/__hierarchy/hierarchy_levels.h>
 #include <cuda/__hierarchy/traits.h>
-#include <cuda/__warp/lane_mask.h>
 #include <cuda/std/__concepts/concept_macros.h>
 #include <cuda/std/__cstddef/types.h>
-#include <cuda/std/__fwd/span.h>
 #include <cuda/std/__type_traits/is_same.h>
 #include <cuda/std/cstdint>
 #include <cuda/std/optional>
 
 #include <cuda/experimental/mgmn/__concepts/device_communicator.h>
 #include <cuda/experimental/mgmn/__coop/communicator_level.cuh>
+#include <cuda/experimental/mgmn/__coop/node_level.cuh>
+#include <cuda/experimental/mgmn/__coop/this_node.cuh>
 
 #include <cuda/std/__cccl/prologue.h>
 
 // NOLINTBEGIN(bugprone-reserved-identifier)
 _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
-// There is only ever one group, made up of size() grids. The unit rank is just the
-// communicator rank.
-class __communicator_mapping_result
-{
-  ::cuda::std::uint32_t __unit_count_;
-  ::cuda::std::uint32_t __unit_rank_;
-
-public:
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr ::cuda::std::size_t static_group_count()
-  {
-    return 1;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API ::cuda::std::uint32_t group_count() const
-  {
-    return static_group_count();
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr ::cuda::std::size_t static_group_rank()
-  {
-    return 0;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API constexpr ::cuda::std::uint32_t group_rank() const
-  {
-    return static_group_rank();
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr bool has_uniform_static_unit_count()
-  {
-    return true;
-  }
-
-  // We can't know the number of ranks statically, the communicator only exists at runtime.
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr ::cuda::std::size_t static_unit_count()
-  {
-    return ::cuda::std::dynamic_extent;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr ::cuda::std::size_t static_unit_count(::cuda::std::size_t __i)
-  {
-    _CCCL_ASSERT(__i < static_group_count(), "__i out of range");
-    return static_unit_count();
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API constexpr ::cuda::std::uint32_t unit_count() const
-  {
-    return __unit_count_;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API constexpr ::cuda::std::uint32_t unit_rank() const
-  {
-    return __unit_rank_;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API constexpr ::cuda::device::lane_mask lane_mask() const
-  {
-    return ::cuda::device::lane_mask::all();
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API constexpr bool is_valid() const
-  {
-    return true;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr bool is_always_exhaustive()
-  {
-    return true;
-  }
-
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr bool is_always_contiguous()
-  {
-    return true;
-  }
-};
-
 //! @brief The group of every thread of a kernel on every rank of a communicator.
 //!
-//! A unit of the group is a grid, i.e. a single launch of the kernel on a single rank, and the
-//! boundary is the communicator. The group models `cuda::experimental::coop::group`, so all
-//! of the usual group queries work. For example, `cuda::grid.rank(group)` is the calling
-//! kernel's rank within the communicator, and `cuda::grid.count(group)` is the number of
-//! ranks.
+//! A unit of the group is a node, i.e. a set of ranks that can address each other's memory
+//! directly, and the boundary is the communicator. The group models
+//! `cuda::experimental::coop::group`. `node.rank(group)` is the index of the calling
+//! kernel's node within the communicator, and `node.count(group)` is the number of nodes.
+//!
+//! The group holds the `this_node` group of the calling rank, see `node()`. Queries below the
+//! node, e.g. the rank of the calling kernel among the ranks of its node, go through that
+//! group. The rank of the calling kernel among all ranks is `communicator().rank()`.
 //!
 //! Every rank of the communicator **must** launch the same kernel, and every thread of every
 //! launch must construct the group at the same point in the kernel. Both construction and
@@ -143,20 +70,20 @@ class this_communicator
   static_assert(::cuda::__is_hierarchy_v<_Hierarchy>);
   static_assert(__device_communicator<_Comm>, "_Comm must be a device communicator");
 
+  using _Node _CCCL_NODEBUG    = this_node<_Hierarchy, _Comm>;
   using _Grid _CCCL_NODEBUG    = ::cuda::__coop::this_grid<_Hierarchy>;
   using _Session _CCCL_NODEBUG = typename _Comm::session_type;
 
-  _Comm __comm_;
-  __communicator_mapping_result __mapping_result_;
-  _Grid __grid_;
-  // Only the root thread of each rank ever talks to the other ranks, so it is the only one
-  // holding a session. Everyone else leaves this empty.
+  _Node __node_;
+  __single_group_mapping_result __mapping_result_;
+  // Only the root block of each rank ever talks to the other ranks, so its threads are the
+  // only ones holding a session. Everyone else leaves this empty.
   mutable ::cuda::std::optional<_Session> __session_{};
 
 public:
-  using unit_level                          = ::cuda::grid_level;
+  using unit_level                          = node_level;
   using boundary_level                      = communicator_level;
-  using __mapping_result_type _CCCL_NODEBUG = __communicator_mapping_result;
+  using __mapping_result_type _CCCL_NODEBUG = __single_group_mapping_result;
   using hierarchy_type                      = _Hierarchy;
 
   //! @brief Constructs the group for the calling thread.
@@ -166,21 +93,20 @@ public:
   _CCCL_TEMPLATE(class _HierarchyLike)
   _CCCL_REQUIRES(::cuda::std::is_same_v<_Hierarchy, ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>>)
   _CCCL_DEVICE_API this_communicator(const _HierarchyLike& __hier_like, const _Comm& __comm)
-      : __comm_{__comm}
-      , __mapping_result_{static_cast<::cuda::std::uint32_t>(__comm.size()),
-                          static_cast<::cuda::std::uint32_t>(__comm.rank())}
-      , __grid_{__hier_like}
+      : __node_{__hier_like, __comm}
+      , __mapping_result_{static_cast<::cuda::std::uint32_t>(__comm.node_count()),
+                          static_cast<::cuda::std::uint32_t>(__comm.node_index())}
   {
-    if (::cuda::gpu_thread.is_root_rank(__grid_))
+    if (::cuda::block.is_root_rank(__grid()))
     {
-      __session_.emplace(__comm_);
+      __session_.emplace(communicator());
     }
-    __grid_.sync();
+    __grid().sync();
   }
 
   _CCCL_DEVICE_API ~this_communicator()
   {
-    __grid_.sync();
+    __grid().sync();
     __session_.reset();
   }
 
@@ -195,7 +121,7 @@ public:
   //! @return The hierarchy of the launched kernel.
   [[nodiscard]] _CCCL_DEVICE_API hierarchy_type hierarchy() const
   {
-    return __grid_.hierarchy();
+    return __node_.hierarchy();
   }
 
   //! @brief Returns the device communicator of this rank.
@@ -203,7 +129,15 @@ public:
   //! @return The device communicator the group was constructed with.
   [[nodiscard]] _CCCL_DEVICE_API const _Comm& communicator() const noexcept _CCCL_LIFETIMEBOUND
   {
-    return __comm_;
+    return __node_.communicator();
+  }
+
+  //! @brief Returns the group of the calling rank's node.
+  //!
+  //! @return The `this_node` group that the calling thread belongs to.
+  [[nodiscard]] _CCCL_DEVICE_API const _Node& node() const noexcept _CCCL_LIFETIMEBOUND
+  {
+    return __node_;
   }
 
   //! @brief Synchronizes every thread of the kernel on every rank.
@@ -211,13 +145,13 @@ public:
   //! Does not return until every thread on every rank has also called `sync()`.
   _CCCL_DEVICE_API void sync() const
   {
-    __grid_.sync();
+    __grid().sync();
     if (__session_.has_value())
     {
-      __comm_.sync(*__session_);
+      communicator().sync(*__session_);
     }
-    // Hold everyone here until the root thread is back from the cross-rank sync.
-    __grid_.sync();
+    // Hold everyone here until the root block is back from the cross-rank sync.
+    __grid().sync();
   }
 
   //! @brief Synchronizes every thread of the kernel on every rank.
@@ -227,13 +161,13 @@ public:
   //! statement.
   _CCCL_DEVICE_API void sync(const ::cuda::__coop::aligned_t&) const
   {
-    __grid_.sync(::cuda::__coop::aligned);
+    __grid().sync(::cuda::__coop::aligned);
     if (__session_.has_value())
     {
-      __comm_.sync(*__session_);
+      communicator().sync(*__session_);
     }
-    // Hold everyone here until the root thread is back from the cross-rank sync.
-    __grid_.sync(::cuda::__coop::aligned);
+    // Hold everyone here until the root block is back from the cross-rank sync.
+    __grid().sync(::cuda::__coop::aligned);
   }
 
   [[nodiscard]] _CCCL_DEVICE_API static constexpr bool is_always_contiguous()
@@ -248,12 +182,12 @@ public:
 
   [[nodiscard]] _CCCL_DEVICE_API const _Grid& __grid() const _CCCL_LIFETIMEBOUND
   {
-    return __grid_;
+    return __node_.__grid();
   }
 
   [[nodiscard]] _CCCL_DEVICE_API _Session& __session() const _CCCL_LIFETIMEBOUND
   {
-    _CCCL_ASSERT(__session_.has_value(), "only the root thread of a rank holds a session");
+    _CCCL_ASSERT(__session_.has_value(), "only the root block of a rank holds a session");
     return *__session_;
   }
 };

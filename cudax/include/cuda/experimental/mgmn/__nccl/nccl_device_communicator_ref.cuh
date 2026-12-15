@@ -51,15 +51,49 @@ _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 //! - The ranks do **not** need to be load/store accessible from each other, so the communicator
 //!   may span several nodes.
 //! - The device communicator must have been created with GIN connections between every pair of
-//!   ranks (`NCCL_GIN_CONNECTION_FULL`), and with at least one world barrier. GIN context 0
-//!   and world barrier 0 belong to this object.
+//!   ranks (`NCCL_GIN_CONNECTION_FULL`), and with at least one LSA barrier and one world
+//!   barrier. GIN context 0, LSA barrier 0 and world barrier 0 belong to this object.
+//! - A node is NCCL's LSA team, i.e. the ranks that are load/store accessible from each other.
 //! - The window must be symmetric. On every rank, the bytes starting at `__offset` are
 //!   reserved for this object, up to `size()` times the size of the largest value a kernel
 //!   exchanges. `__offset` must be suitably aligned for that value.
 class nccl_device_communicator_ref
 {
 public:
+  //! @brief RAII object representing one thread's active connection to the ranks of its node.
+  //!
+  //! Every thread of exactly one block per rank must hold one.
+  class node_session_type
+  {
+  public:
+    //! @brief Opens the session, blocking until every other rank of the node has opened theirs.
+    //!
+    //! @param __comm The device communicator of this rank.
+    _CCCL_DEVICE_API explicit node_session_type(const nccl_device_communicator_ref& __comm)
+        : __barrier_{::ncclCoopCta(), __comm.__dev_comm_, ::ncclTeamTagLsa(), /*index=*/0}
+    {
+      __barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_acquire);
+    }
+
+    _CCCL_DEVICE_API ~node_session_type()
+    {
+      __barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_release);
+    }
+
+    node_session_type(const node_session_type&)            = delete;
+    node_session_type(node_session_type&&)                 = delete;
+    node_session_type& operator=(const node_session_type&) = delete;
+    node_session_type& operator=(node_session_type&&)      = delete;
+
+  private:
+    friend class nccl_device_communicator_ref;
+
+    ::ncclLsaBarrierSession<::ncclCoopCta> __barrier_;
+  };
+
   //! @brief RAII object representing one thread's active connection to the other ranks.
+  //!
+  //! Every thread of exactly one block per rank must hold one.
   class session_type
   {
   public:
@@ -68,20 +102,20 @@ public:
     //! @param __comm The device communicator of this rank.
     _CCCL_DEVICE_API explicit session_type(const nccl_device_communicator_ref& __comm)
         : __gin_{__comm.__dev_comm_, /*contextIndex=*/0}
-        , __barrier_{::ncclCoopThread(), ::ncclTeamTagWorld(), __gin_, /*index=*/0}
+        , __barrier_{::ncclCoopCta(), ::ncclTeamTagWorld(), __gin_, /*index=*/0}
     {
       // put() divides the peer rank by the stride, so anything but 1 sends our values to the
       // wrong rank.
       _CCCL_ASSERT(__comm.__dev_comm_.ginConnectionStride == 1,
                    "every rank must have a GIN connection to every other rank");
-      __barrier_.sync(::ncclCoopThread(), ::cuda::memory_order_acquire, ::ncclGinFenceLevel::None);
+      __barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_acquire, ::ncclGinFenceLevel::None);
     }
 
     _CCCL_DEVICE_API ~session_type()
     {
       // Nothing forces a sync() after the last store(), and the puts must not outlive us.
-      __gin_.flush(::ncclCoopThread());
-      __barrier_.sync(::ncclCoopThread(), ::cuda::memory_order_release, ::ncclGinFenceLevel::None);
+      __gin_.flush(::ncclCoopCta());
+      __barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_release, ::ncclGinFenceLevel::None);
     }
 
     session_type(const session_type&)            = delete;
@@ -94,7 +128,7 @@ public:
 
     ::ncclGin __gin_;
     // The hybrid barrier, i.e. load/store within a node and GIN across nodes.
-    ::ncclBarrierSession<::ncclCoopThread> __barrier_;
+    ::ncclBarrierSession<::ncclCoopCta> __barrier_;
   };
 
   //! @brief Constructs a device communicator from NCCL device objects.
@@ -125,16 +159,57 @@ public:
     return __dev_comm_.nRanks;
   }
 
+  //! @brief Returns the rank of this kernel among the ranks of its node.
+  //!
+  //! @return The rank, in the range `[0, node_size())`.
+  [[nodiscard]] _CCCL_API ::cuda::std::int32_t node_rank() const noexcept
+  {
+    return __dev_comm_.lsaRank;
+  }
+
+  //! @brief Returns the number of ranks on this kernel's node.
+  //!
+  //! @return The number of ranks.
+  [[nodiscard]] _CCCL_API ::cuda::std::int32_t node_size() const noexcept
+  {
+    return __dev_comm_.lsaSize;
+  }
+
+  //! @brief Returns the index of this kernel's node in the communicator.
+  //!
+  //! @return The index, in the range `[0, node_count())`.
+  [[nodiscard]] _CCCL_DEVICE_API ::cuda::std::int32_t node_index() const noexcept
+  {
+    // The rail team is made up of the ranks with our LSA rank, one per node.
+    return ::ncclTeamRail(__dev_comm_).rank;
+  }
+
+  //! @brief Returns the number of nodes in the communicator.
+  //!
+  //! @return The number of nodes.
+  [[nodiscard]] _CCCL_DEVICE_API ::cuda::std::int32_t node_count() const noexcept
+  {
+    return ::ncclTeamRail(__dev_comm_).nRanks;
+  }
+
+  //! @brief Waits until every rank of the node has called `sync()`.
+  //!
+  //! @param __session The session of the calling thread.
+  _CCCL_DEVICE_API void sync(node_session_type& __session) const
+  {
+    __session.__barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_acq_rel);
+  }
+
   //! @brief Waits until every rank has called `sync()`.
   //!
   //! @param __session The session of the calling thread.
   _CCCL_DEVICE_API void sync(session_type& __session) const
   {
     // Our slot is the source of the puts in store(), it isn't safe to overwrite until flushed.
-    __session.__gin_.flush(::ncclCoopThread());
+    __session.__gin_.flush(::ncclCoopCta());
     // The put fence is what makes load() safe, every put issued to us before the barrier has
     // landed by the time it returns.
-    __session.__barrier_.sync(::ncclCoopThread(), ::cuda::memory_order_acq_rel, ::ncclGinFenceLevel::Put);
+    __session.__barrier_.sync(::ncclCoopCta(), ::cuda::memory_order_acq_rel, ::ncclGinFenceLevel::Put);
   }
 
   //! @brief Makes `__value` readable by every rank after the next `sync()`.

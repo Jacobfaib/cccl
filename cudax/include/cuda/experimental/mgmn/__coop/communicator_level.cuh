@@ -29,11 +29,11 @@
 // NOLINTBEGIN(bugprone-reserved-identifier)
 _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
-//! @brief The hierarchy level above `cuda::grid_level`, i.e. all ranks of a communicator.
+//! @brief The hierarchy level above `node_level`, i.e. all nodes of a communicator.
 //!
-//! A unit of this level is a single kernel launch on a single rank. It serves as the boundary
-//! of `this_communicator`. Note that it is deliberately *not* part of a launch configuration,
-//! since no single launch can ever span more than one rank.
+//! A unit of this level is a node. It serves as the boundary of `this_communicator`. Note
+//! that it is deliberately *not* part of a launch configuration, since no single launch can
+//! ever span more than one rank.
 struct communicator_level : ::cuda::hierarchy_level_base<communicator_level>
 {
   using __product_type _CCCL_NODEBUG = ::cuda::std::uint64_t;
