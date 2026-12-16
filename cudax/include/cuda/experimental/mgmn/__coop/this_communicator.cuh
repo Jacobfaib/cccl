@@ -43,27 +43,6 @@
 // NOLINTBEGIN(bugprone-reserved-identifier)
 _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
-//! @brief The group of every thread of a kernel on every rank of a communicator.
-//!
-//! A unit of the group is a node, i.e. a set of ranks that can address each other's memory
-//! directly, and the boundary is the communicator. The group models
-//! `cuda::experimental::coop::group`. `node.rank(group)` is the index of the calling
-//! kernel's node within the communicator, and `node.count(group)` is the number of nodes.
-//!
-//! The group holds the `this_node` group of the calling rank, see `node()`. Queries below the
-//! node, e.g. the rank of the calling kernel among the ranks of its node, go through that
-//! group. The rank of the calling kernel among all ranks is `communicator().rank()`.
-//!
-//! Every rank of the communicator **must** launch the same kernel, and every thread of every
-//! launch must construct the group at the same point in the kernel. Both construction and
-//! destruction are synchronization points for the entire group. Neither returns until every
-//! thread on every rank has reached it.
-//!
-//! The group needs to synchronize the whole grid, so the kernel must be launched with
-//! `cuda::cooperative_launch`.
-//!
-//! @tparam _Hierarchy The hierarchy of the launched kernel.
-//! @tparam _Comm The device communicator type. Must model the device communicator concept.
 template <class _Hierarchy, class _Comm>
 class this_communicator
 {
