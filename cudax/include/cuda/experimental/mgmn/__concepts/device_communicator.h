@@ -33,25 +33,6 @@
 // NOLINTBEGIN(bugprone-reserved-identifier)
 _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
-//! The handle a kernel uses to talk to its counterparts on the other ranks. It gets passed to
-//! kernels by value, hence the trivially copyable requirement.
-//!
-//! A communicator talks to the ranks within a boundary, which is a hierarchy level above the
-//! grid. For example `node_level` for the ranks that can address each other's memory directly,
-//! or `node_cluster_level` for the ranks it reaches over the network. A communicator may
-//! support several boundaries, and everything below is relative to the one that is asked for.
-//!
-//! - `rank(boundary)` and `size(boundary)` are our rank among, and the number of, the ranks
-//!   within the boundary.
-//! - `sync(boundary)` is collective, i.e. it doesn't return until every rank within the
-//!   boundary has also called it.
-//! - `store(boundary, value)` makes `value` readable by every rank within the boundary, but
-//!   only after the next `sync(boundary)`.
-//! - `load<T>(boundary, peer)` returns whatever the rank that is `peer` within the boundary
-//!   last stored.
-//!
-//! `sync()`, `store()` and `load()` are called by exactly one thread per rank. Nothing else
-//! synchronizes the ranks, in particular neither creating nor destroying a communicator does.
 template <class _Comm, class _Boundary, class _Tp = int>
 _CCCL_CONCEPT __device_communicator_impl = _CCCL_REQUIRES_EXPR(
   (_Comm, _Boundary, _Tp),

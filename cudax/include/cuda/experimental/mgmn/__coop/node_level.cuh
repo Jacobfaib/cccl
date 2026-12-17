@@ -39,14 +39,6 @@ _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
 struct node_cluster_level;
 
-//! @brief The hierarchy level above `cuda::grid_level`, i.e. the ranks of a single node.
-//!
-//! A unit of this level is a grid, i.e. a single kernel launch on a single rank. "Node" here
-//! means the set of ranks that can address each other's memory directly. This is usually, but
-//! not necessarily, a physical machine.
-//!
-//! A launch only ever starts the grid of the calling rank. The level describes the grids that
-//! the other ranks of the node launch alongside it.
 struct node_level : ::cuda::hierarchy_level_base<node_level>
 {
   using __product_type _CCCL_NODEBUG  = ::cuda::std::uint64_t;
@@ -56,20 +48,12 @@ struct node_level : ::cuda::hierarchy_level_base<node_level>
 
 _CCCL_GLOBAL_CONSTANT node_level node;
 
-//! @brief Describes a node with a statically known number of grids.
-//!
-//! @return The level description of a node of `_Grids` grids.
 template <::cuda::std::size_t _Grids>
 [[nodiscard]] _CCCL_API constexpr auto node_dims() noexcept
 {
   return ::cuda::hierarchy_level_desc<node_level, ::cuda::std::extents<unsigned, _Grids, 1, 1>>{};
 }
 
-//! @brief Describes a node with a number of grids known only at runtime.
-//!
-//! @param __grids The number of grids, i.e. the number of ranks of the node.
-//!
-//! @return The level description of a node of `__grids` grids.
 [[nodiscard]] _CCCL_API constexpr auto node_dims(unsigned __grids) noexcept
 {
   using _Extents = ::cuda::std::extents<unsigned, ::cuda::std::dynamic_extent, 1, 1>;

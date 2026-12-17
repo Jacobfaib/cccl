@@ -23,10 +23,8 @@
 
 #if _CCCL_CUDA_COMPILATION() && defined(_CCCL_ENABLE_GROUPS)
 
-#  include <cuda/__coop/__group/fwd.h>
 #  include <cuda/__coop/__group/mapping/mapping_result.h>
 #  include <cuda/__coop/__group/tags.h>
-#  include <cuda/__coop/__group/this_group.h>
 #  include <cuda/__coop/__group/traits.h>
 #  include <cuda/__fwd/hierarchy.h>
 #  include <cuda/__hierarchy/hierarchy_level_base.h>
@@ -35,61 +33,36 @@
 #  include <cuda/__hierarchy/traits.h>
 #  include <cuda/__warp/lane_mask.h>
 #  include <cuda/std/__concepts/concept_macros.h>
+#  include <cuda/std/__memory/addressof.h>
 #  include <cuda/std/__type_traits/is_same.h>
 #  include <cuda/std/__utility/declval.h>
+#  include <cuda/std/__utility/forward.h>
+#  include <cuda/std/__utility/move.h>
 #  include <cuda/std/cstdint>
 
 #  include <cuda/experimental/mgmn/__concepts/device_communicator.h>
+#  include <cuda/experimental/mgmn/__coop/comm_synchronizer.cuh>
 
 #  include <cuda/std/__cccl/prologue.h>
 
 // NOLINTBEGIN(bugprone-reserved-identifier)
 _CCCL_BEGIN_NAMESPACE_CUDA_MGMN
 
-//! @brief The group of every thread of a kernel on every rank within a boundary.
-//!
-//! The boundary is a hierarchy level above the grid, for example `node_level` for the ranks of
-//! the calling rank's node, or `node_cluster_level` for the ranks of every node. The unit is
-//! the grid or any level below it. The group models `cuda::experimental::coop::group`, so all
-//! of the usual group queries work. For example, with a grid unit `cuda::grid.rank(group)` is
-//! the calling kernel's rank among the ranks within the boundary, and `cuda::grid.count(group)`
-//! is the number of those ranks.
-//!
-//! Every rank within the boundary **must** launch the same kernel with the same hierarchy, and
-//! every thread of every launch must construct the group. Neither construction nor destruction
-//! synchronize the group. The ranks only meet in `sync()`, so it is up to the caller to call
-//! it before relying on anything another rank did.
-//!
-//! The hierarchy must contain the boundary level, and must describe exactly one grid per rank
-//! within the boundary. `sync()` synchronizes the whole grid, so the kernel must be launched
-//! with `cuda::cooperative_launch`.
-//!
-//! @par Snippet
-//! @code
-//! struct kernel
-//! {
-//!   template <class Config, class Comm>
-//!   __device__ void operator()(const Config& config, const Comm& comm) const
-//!   {
-//!     const cudax::mgmn::comm_group group{cuda::grid, cudax::mgmn::node, comm, config};
-//!     // 0 on the first rank of the node, 1 on the second, and so on.
-//!     const auto rank = cuda::grid.rank(group);
-//!     group.sync();
-//!   }
-//! };
-//!
-//! // Every rank of a node of 4 ranks launches the same kernel.
-//! const auto config = cuda::make_config(
-//!   cudax::mgmn::node_dims<4>(), cuda::grid_dims<8>(), cuda::block_dims<128>(), cuda::cooperative_launch{});
-//! cuda::launch(stream, config, kernel{}, comm);
-//! @endcode
-//!
-//! @tparam _Unit The unit level of the group. Must be `cuda::grid_level` or a level below it.
-//! @tparam _Boundary The boundary level of the group. Must be a level above `cuda::grid_level`.
-//! @tparam _Hierarchy The hierarchy of the launched kernel, including the boundary level.
-//! @tparam _Comm The device communicator type. Must model the device communicator concept for
-//!               `_Boundary`.
-template <class _Unit, class _Boundary, class _Hierarchy, class _Comm>
+// A comm_group is always a single group that spans the whole boundary.
+template <class _Unit, class _Boundary, class _Hierarchy>
+using __comm_group_mapping_result_t _CCCL_NODEBUG = ::cuda::__coop::__mapping_result<
+  ::cuda::__coop::__uniform_static_unit_count<1, ::cuda::__static_count_query<_Unit, _Boundary, _Hierarchy>()>,
+  /* _IsAlwaysExhaustive */ true,
+  /* _IsAlwaysContiguous */ true>;
+
+template <class _Unit, class _Boundary, class _Hierarchy, class _Synchronizer>
+using __comm_group_synchronizer_instance_t _CCCL_NODEBUG =
+  decltype(::cuda::std::declval<_Synchronizer&>().make_instance(
+    ::cuda::std::declval<const _Unit&>(),
+    ::cuda::std::declval<const _Boundary&>(),
+    ::cuda::std::declval<const __comm_group_mapping_result_t<_Unit, _Boundary, _Hierarchy>&>()));
+
+template <class _Unit, class _Boundary, class _Hierarchy, class _Comm, class _SynchronizerInstance>
 class comm_group
 {
   static_assert(::cuda::__is_hierarchy_v<_Hierarchy>);
@@ -102,81 +75,80 @@ class comm_group
                 "the hierarchy of a comm_group must have the boundary, grid and block levels");
   static_assert(__device_communicator<_Comm, _Boundary>, "_Comm must be a device communicator for the boundary");
 
-  // The local groups reconstruct their hierarchy from the CUDA built-ins, which know nothing
-  // about the levels above the grid.
-  using _GridHierarchy _CCCL_NODEBUG =
-    decltype(::cuda::std::declval<const _Hierarchy&>().fragment(::cuda::gpu_thread, ::cuda::grid));
-  using _Grid _CCCL_NODEBUG = ::cuda::__coop::this_grid<_GridHierarchy>;
+  using _MappingResult _CCCL_NODEBUG = __comm_group_mapping_result_t<_Unit, _Boundary, _Hierarchy>;
 
-  static constexpr auto __static_unit_count = ::cuda::__static_count_query<_Unit, _Boundary, _Hierarchy>();
-  using _MappingResult _CCCL_NODEBUG =
-    ::cuda::__coop::__mapping_result<::cuda::__coop::__uniform_static_unit_count<1, __static_unit_count>, true, true>;
-
-  _Comm __comm_;
+  _Comm* __comm_;
   _Hierarchy __hierarchy_;
-  _Grid __grid_;
   _MappingResult __mapping_result_;
+  _SynchronizerInstance __synchronizer_instance_;
 
-  // The grids are numbered by their rank within the boundary, and the units of a grid keep
-  // the order they have in the grid.
   [[nodiscard]] _CCCL_DEVICE_API _MappingResult __make_mapping_result() const
   {
-    const auto __grid_count = static_cast<::cuda::std::uint32_t>(__comm_.size(_Boundary{}));
-    const auto __grid_rank  = static_cast<::cuda::std::uint32_t>(__comm_.rank(_Boundary{}));
+    constexpr ::cuda::std::uint32_t __group_count = 1;
+    constexpr ::cuda::std::uint32_t __group_rank  = 0;
+    const auto __grid_count                       = static_cast<::cuda::std::uint32_t>(__comm_->size(_Boundary{}));
+    const auto __grid_rank                        = static_cast<::cuda::std::uint32_t>(__comm_->rank(_Boundary{}));
 
     if constexpr (::cuda::std::is_same_v<_Unit, ::cuda::grid_level>)
     {
-      return {1, 0, __grid_count, __grid_rank, ::cuda::device::lane_mask::all()};
+      return {__group_count, __group_rank, __grid_count, __grid_rank, ::cuda::device::lane_mask::all()};
     }
     else
     {
-      const auto __grid_hierarchy  = __hierarchy_.fragment(::cuda::gpu_thread, ::cuda::grid);
+      auto&& __grid_hierarchy      = __hierarchy_.fragment(::cuda::gpu_thread, ::cuda::grid);
       const auto __units_in_grid   = _Unit::template count_as<::cuda::std::uint32_t>(::cuda::grid, __grid_hierarchy);
       const auto __unit_grid_rank  = _Unit::template rank_as<::cuda::std::uint32_t>(::cuda::grid, __grid_hierarchy);
       const auto __unit_count      = __grid_count * __units_in_grid;
       const auto __unit_group_rank = (__grid_rank * __units_in_grid) + __unit_grid_rank;
-      return {1, 0, __unit_count, __unit_group_rank, ::cuda::device::lane_mask::all()};
-    }
-  }
 
-  template <class... _Tags>
-  _CCCL_DEVICE_API void __sync_impl(const _Tags&... __tags) const
-  {
-    __grid_.sync(__tags...);
-    // Only the root thread of each rank ever talks to the other ranks.
-    if (::cuda::gpu_thread.is_root_rank(__grid_))
-    {
-      __comm_.sync(_Boundary{});
+      return {__group_count, __group_rank, __unit_count, __unit_group_rank, ::cuda::device::lane_mask::all()};
     }
-    // Hold everyone here until the root thread is back from the cross-rank sync.
-    __grid_.sync(__tags...);
   }
 
 public:
-  using unit_level                          = _Unit;
-  using boundary_level                      = _Boundary;
-  using hierarchy_type                      = _Hierarchy;
-  using arrival_token                       = ::cuda::__coop::disabled_arrival_token;
-  using __mapping_result_type _CCCL_NODEBUG = _MappingResult;
+  using unit_level                                 = _Unit;
+  using boundary_level                             = _Boundary;
+  using hierarchy_type                             = _Hierarchy;
+  using __mapping_result_type _CCCL_NODEBUG        = _MappingResult;
+  using __synchronizer_instance_type _CCCL_NODEBUG = _SynchronizerInstance;
+  using arrival_token                              = typename _SynchronizerInstance::arrival_token;
 
-  //! @brief Constructs the group for the calling thread.
-  //!
-  //! The number of grids that the hierarchy has within the boundary must equal the number of
-  //! ranks that `__comm` has within the boundary.
-  //!
-  //! @param __comm The device communicator of this rank.
-  //! @param __hier_like The launch configuration of the kernel, or its hierarchy.
+  [[nodiscard]] _CCCL_DEVICE_API static constexpr bool provides_arrive_wait()
+  {
+    return _SynchronizerInstance::provides_arrive_wait();
+  }
+
   _CCCL_TEMPLATE(class _HierarchyLike)
-  _CCCL_REQUIRES(::cuda::std::is_same_v<_Hierarchy, ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>>)
+  _CCCL_REQUIRES(
+    ::cuda::std::is_same_v<_Hierarchy, ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>> _CCCL_AND ::cuda::std::
+      is_same_v<_SynchronizerInstance,
+                __comm_group_synchronizer_instance_t<_Unit, _Boundary, _Hierarchy, comm_synchronizer<_Comm>>>)
   _CCCL_DEVICE_API explicit comm_group(
-    const _Unit&, const _Boundary&, const _Comm& __comm, const _HierarchyLike& __hier_like)
-      : __comm_{__comm}
+    const _Unit& __unit,
+    const _Boundary& __boundary,
+    _Comm& __comm _CCCL_LIFETIMEBOUND,
+    const _HierarchyLike& __hier_like)
+      : comm_group{__unit, __boundary, __comm, __hier_like, comm_synchronizer<_Comm>{__comm}}
+  {}
+
+  _CCCL_TEMPLATE(class _HierarchyLike, class _Synchronizer)
+  _CCCL_REQUIRES(
+    ::cuda::std::is_same_v<_Hierarchy, ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>> _CCCL_AND ::cuda::std::
+      is_same_v<_SynchronizerInstance, __comm_group_synchronizer_instance_t<_Unit, _Boundary, _Hierarchy, _Synchronizer>>)
+  _CCCL_DEVICE_API explicit comm_group(
+    const _Unit& __unit,
+    const _Boundary& __boundary,
+    _Comm& __comm _CCCL_LIFETIMEBOUND,
+    const _HierarchyLike& __hier_like,
+    _Synchronizer&& __synchronizer)
+      : __comm_{::cuda::std::addressof(__comm)}
       , __hierarchy_{::cuda::__unpack_hierarchy_if_needed(__hier_like)}
-      , __grid_{__hierarchy_.fragment(::cuda::gpu_thread, ::cuda::grid)}
       , __mapping_result_{__make_mapping_result()}
+      , __synchronizer_instance_{
+          ::cuda::std::forward<_Synchronizer>(__synchronizer).make_instance(__unit, __boundary, __mapping_result_)}
   {
     _CCCL_ASSERT(::cuda::grid.count_as<::cuda::std::int32_t>(_Boundary{}, __hierarchy_)
-                   == static_cast<::cuda::std::int32_t>(__comm_.size(_Boundary{})),
+                   == static_cast<::cuda::std::int32_t>(__comm_->size(_Boundary{})),
                  "the hierarchy must have one grid per rank within the boundary");
   }
 
@@ -186,20 +158,24 @@ public:
   comm_group& operator=(const comm_group&) = delete;
   comm_group& operator=(comm_group&&)      = delete;
 
-  //! @brief Returns the hierarchy of the launched kernel, including the boundary level.
-  //!
-  //! @return The hierarchy the group was constructed with.
+  _CCCL_DEVICE_API ~comm_group()
+  {
+    __synchronizer_instance_.deinit(__mapping_result_, __hierarchy_);
+  }
+
   [[nodiscard]] _CCCL_DEVICE_API hierarchy_type hierarchy() const
   {
     return __hierarchy_;
   }
 
-  //! @brief Returns the device communicator of this rank.
-  //!
-  //! @return The device communicator the group was constructed with.
-  [[nodiscard]] _CCCL_DEVICE_API const _Comm& communicator() const noexcept _CCCL_LIFETIMEBOUND
+  [[nodiscard]] _CCCL_DEVICE_API const _Comm& communicator() const noexcept
   {
-    return __comm_;
+    return *__comm_;
+  }
+
+  [[nodiscard]] _CCCL_DEVICE_API _Comm& communicator() noexcept
+  {
+    return *__comm_;
   }
 
   [[nodiscard]] _CCCL_DEVICE_API static constexpr bool is_always_contiguous()
@@ -207,29 +183,44 @@ public:
     return __mapping_result_type::is_always_contiguous();
   }
 
-  // The communicator can only synchronize the whole group.
-  [[nodiscard]] _CCCL_DEVICE_API static constexpr bool provides_arrive_wait()
-  {
-    return false;
-  }
-
-  //! @brief Synchronizes every thread of the kernel on every rank within the boundary.
-  //!
-  //! Does not return until every thread on every rank within the boundary has also called
-  //! `sync()`.
   _CCCL_DEVICE_API void sync() const
   {
-    __sync_impl();
+    __synchronizer_instance_.do_sync(__hierarchy_);
   }
 
-  //! @brief Synchronizes every thread of the kernel on every rank within the boundary.
-  //!
-  //! Does not return until every thread on every rank within the boundary has also called
-  //! `sync()`. By passing `aligned`, the caller guarantees that all threads of this rank
-  //! execute the same `sync()` statement.
-  _CCCL_DEVICE_API void sync(const ::cuda::__coop::aligned_t& __tag) const
+  _CCCL_DEVICE_API void sync(const ::cuda::__coop::aligned_t&) const
   {
-    __sync_impl(__tag);
+    __synchronizer_instance_.do_sync_aligned(__hierarchy_);
+  }
+
+  _CCCL_TEMPLATE(class _SynchronizerInstance2 = _SynchronizerInstance)
+  _CCCL_REQUIRES((_SynchronizerInstance2::provides_arrive_wait()))
+  [[nodiscard]] _CCCL_DEVICE_API typename _SynchronizerInstance2::arrival_token arrive() const
+  {
+    return __synchronizer_instance_.do_arrive(__hierarchy_);
+  }
+
+  _CCCL_TEMPLATE(class _SynchronizerInstance2 = _SynchronizerInstance)
+  _CCCL_REQUIRES((_SynchronizerInstance2::provides_arrive_wait()))
+  [[nodiscard]] _CCCL_DEVICE_API typename _SynchronizerInstance2::arrival_token
+  arrive(const ::cuda::__coop::aligned_t&) const
+  {
+    return __synchronizer_instance_.do_arrive_aligned(__hierarchy_);
+  }
+
+  _CCCL_TEMPLATE(class _SynchronizerInstance2 = _SynchronizerInstance)
+  _CCCL_REQUIRES((_SynchronizerInstance2::provides_arrive_wait()))
+  _CCCL_DEVICE_API void wait(typename _SynchronizerInstance2::arrival_token&& __tok) const
+  {
+    __synchronizer_instance_.do_wait(__hierarchy_, ::cuda::std::move(__tok));
+  }
+
+  _CCCL_TEMPLATE(class _SynchronizerInstance2 = _SynchronizerInstance)
+  _CCCL_REQUIRES((_SynchronizerInstance2::provides_arrive_wait()))
+  _CCCL_DEVICE_API void wait(const ::cuda::__coop::aligned_t&,
+                             typename _SynchronizerInstance2::arrival_token&& __tok) const
+  {
+    __synchronizer_instance_.do_wait_aligned(__hierarchy_, ::cuda::std::move(__tok));
   }
 
   [[nodiscard]] _CCCL_DEVICE_API const __mapping_result_type& __mapping_result() const _CCCL_LIFETIMEBOUND
@@ -237,16 +228,39 @@ public:
     return __mapping_result_;
   }
 
-  [[nodiscard]] _CCCL_DEVICE_API const _Grid& __grid() const _CCCL_LIFETIMEBOUND
+  [[nodiscard]] _CCCL_DEVICE_API const _SynchronizerInstance& __synchronizer_instance() const _CCCL_LIFETIMEBOUND
   {
-    return __grid_;
+    return __synchronizer_instance_;
   }
 };
 
-_CCCL_TEMPLATE(class _Unit, class _Boundary, class _Comm, class _HierarchyLike)
+_CCCL_TEMPLATE(class _Unit,
+               class _Boundary,
+               class _Comm,
+               class _HierarchyLike,
+               class _Hierarchy = ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>)
 _CCCL_REQUIRES(::cuda::__is_or_has_hierarchy_member_v<_HierarchyLike>)
-_CCCL_DEDUCTION_GUIDE_ATTRIBUTES comm_group(const _Unit&, const _Boundary&, const _Comm&, const _HierarchyLike&)
-  -> comm_group<_Unit, _Boundary, ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>, _Comm>;
+_CCCL_DEDUCTION_GUIDE_ATTRIBUTES comm_group(const _Unit&, const _Boundary&, _Comm&, const _HierarchyLike&)
+  -> comm_group<_Unit,
+                _Boundary,
+                _Hierarchy,
+                _Comm,
+                __comm_group_synchronizer_instance_t<_Unit, _Boundary, _Hierarchy, comm_synchronizer<_Comm>>>;
+
+_CCCL_TEMPLATE(class _Unit,
+               class _Boundary,
+               class _Comm,
+               class _HierarchyLike,
+               class _Synchronizer,
+               class _Hierarchy = ::cuda::__coop::__hierarchy_type_of<_HierarchyLike>)
+_CCCL_REQUIRES(::cuda::__is_or_has_hierarchy_member_v<_HierarchyLike>)
+_CCCL_DEDUCTION_GUIDE_ATTRIBUTES
+comm_group(const _Unit&, const _Boundary&, _Comm&, const _HierarchyLike&, _Synchronizer&&)
+  -> comm_group<_Unit,
+                _Boundary,
+                _Hierarchy,
+                _Comm,
+                __comm_group_synchronizer_instance_t<_Unit, _Boundary, _Hierarchy, _Synchronizer>>;
 
 _CCCL_END_NAMESPACE_CUDA_MGMN
 

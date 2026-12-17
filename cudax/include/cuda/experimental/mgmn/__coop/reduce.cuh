@@ -24,6 +24,7 @@
 #if _CCCL_CUDA_COMPILATION() && defined(_CCCL_ENABLE_GROUPS)
 
 #  include <cuda/__coop/__group/tags.h>
+#  include <cuda/__coop/__group/this_group.h>
 #  include <cuda/__hierarchy/hierarchy_levels.h>
 #  include <cuda/std/__cstddef/types.h>
 #  include <cuda/std/__type_traits/is_trivially_copyable.h>
@@ -54,11 +55,12 @@ template <bool _Broadcasted,
           class _Boundary,
           class _Hierarchy,
           class _Comm,
+          class _SynchronizerInstance,
           class _Tp,
           ::cuda::std::size_t _Np,
           class _RedFn>
 [[nodiscard]] _CCCL_DEVICE_API auto __reduce_comm_group_impl(
-  const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm>& __group,
+  const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm, _SynchronizerInstance>& __group,
   _Tp (&__thread_data)[_Np],
   _RedFn&& __red_fn)
 {
@@ -67,7 +69,7 @@ template <bool _Broadcasted,
   static_assert(::cuda::experimental::mgmn::__device_communicator<_Comm, _Boundary, _Tp>,
                 "cuda::coop::reduce requires a communicator that can exchange the value type within the boundary");
 
-  const auto& __grid   = __group.__grid();
+  const ::cuda::__coop::this_grid __grid{__group.hierarchy().fragment(::cuda::gpu_thread, ::cuda::grid)};
   const auto& __comm   = __group.communicator();
   const bool __is_root = ::cuda::gpu_thread.is_root_rank(__grid);
 
@@ -114,69 +116,33 @@ template <bool _Broadcasted,
   }
 }
 
-//! @brief Reduces the values of every thread of a kernel on every rank of a `comm_group`.
-//!
-//! Treats the `_Np` values of every thread, on every rank within the boundary of the group, as
-//! one big sequence and reduces it with `__red_fn`. Only the root thread of rank 0 within the
-//! boundary gets the result, everyone else gets an empty optional.
-//!
-//! This is a collective call: every thread of the kernel, on every rank within the boundary,
-//! must make it at the same point in the kernel. `__red_fn` must be associative and
-//! commutative, and must describe the same operation on every rank. The value type must be
-//! trivially copyable since it has to cross ranks.
-//!
-//! @par Snippet
-//! @code
-//! const cudax::mgmn::comm_group group{cuda::grid, cudax::mgmn::node, comm, config};
-//! // Every thread on every rank of the node contributes a 1.
-//! int ones[] = {1};
-//! // Holds the number of threads on the node in the root thread of rank 0.
-//! const auto count = cudax::coop::reduce(group, ones, cuda::std::plus<>{});
-//! @endcode
-//!
-//! @param __group The communicator group.
-//! @param __thread_data The values of the calling thread.
-//! @param __red_fn The binary reduction operator.
-//!
-//! @return The reduced value in the root thread of rank 0, otherwise an empty optional.
-template <class _Unit, class _Boundary, class _Hierarchy, class _Comm, class _Tp, ::cuda::std::size_t _Np, class _RedFn>
-[[nodiscard]] _CCCL_DEVICE_API ::cuda::std::optional<_Tp>
-reduce(const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm>& __group,
-       _Tp (&__thread_data)[_Np],
-       _RedFn __red_fn)
+template <class _Unit,
+          class _Boundary,
+          class _Hierarchy,
+          class _Comm,
+          class _SynchronizerInstance,
+          class _Tp,
+          ::cuda::std::size_t _Np,
+          class _RedFn>
+[[nodiscard]] _CCCL_DEVICE_API ::cuda::std::optional<_Tp> reduce(
+  const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm, _SynchronizerInstance>& __group,
+  _Tp (&__thread_data)[_Np],
+  _RedFn __red_fn)
 {
   return ::cuda::experimental::coop::__reduce_comm_group_impl<false>(__group, __thread_data, __red_fn);
 }
 
-//! @brief Reduces the values of every thread on every rank, broadcasting the result.
-//!
-//! Treats the `_Np` values of every thread, on every rank within the boundary of the group, as
-//! one big sequence and reduces it with `__red_fn`. Every thread on every rank gets the same
-//! result.
-//!
-//! This is a collective call: every thread of the kernel, on every rank within the boundary,
-//! must make it at the same point in the kernel. `__red_fn` must be associative and
-//! commutative, and must describe the same operation on every rank. The value type must be
-//! trivially copyable since it has to cross ranks.
-//!
-//! @par Snippet
-//! @code
-//! const cudax::mgmn::comm_group group{cuda::grid, cudax::mgmn::node, comm, config};
-//! // Every thread on every rank of the node contributes a 1.
-//! int ones[] = {1};
-//! // Holds the number of threads on the node, in every thread.
-//! const int count = cudax::coop::reduce(cudax::broadcasted, group, ones, cuda::std::plus<>{});
-//! @endcode
-//!
-//! @param __group The communicator group.
-//! @param __thread_data The values of the calling thread.
-//! @param __red_fn The binary reduction operator.
-//!
-//! @return The reduced value.
-template <class _Unit, class _Boundary, class _Hierarchy, class _Comm, class _Tp, ::cuda::std::size_t _Np, class _RedFn>
+template <class _Unit,
+          class _Boundary,
+          class _Hierarchy,
+          class _Comm,
+          class _SynchronizerInstance,
+          class _Tp,
+          ::cuda::std::size_t _Np,
+          class _RedFn>
 [[nodiscard]] _CCCL_DEVICE_API _Tp reduce(
   broadcasted_t,
-  const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm>& __group,
+  const ::cuda::experimental::mgmn::comm_group<_Unit, _Boundary, _Hierarchy, _Comm, _SynchronizerInstance>& __group,
   _Tp (&__thread_data)[_Np],
   _RedFn __red_fn)
 {
