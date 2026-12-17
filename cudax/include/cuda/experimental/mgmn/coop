@@ -29,11 +29,10 @@
 
 // IWYU pragma: begin_exports
 #  include <cuda/experimental/mgmn/__concepts/device_communicator.h>
-#  include <cuda/experimental/mgmn/__coop/communicator_level.cuh>
+#  include <cuda/experimental/mgmn/__coop/comm_group.cuh>
+#  include <cuda/experimental/mgmn/__coop/node_cluster_level.cuh>
 #  include <cuda/experimental/mgmn/__coop/node_level.cuh>
 #  include <cuda/experimental/mgmn/__coop/reduce.cuh>
-#  include <cuda/experimental/mgmn/__coop/this_communicator.cuh>
-#  include <cuda/experimental/mgmn/__coop/this_node.cuh>
 // IWYU pragma: end_exports
 
 #endif // !_CCCL_ENABLE_GROUPS
